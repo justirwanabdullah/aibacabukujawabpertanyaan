@@ -1,0 +1,10 @@
+streamlit==1.32.0
+langchain==0.1.11
+langchain-community==0.0.27
+sentence-transformers==2.5.1
+transformers==4.38.2
+torch==2.2.1
+faiss-cpu==1.8.0
+pypdf==4.1.0
+docx2txt==0.8
+accelerate==0.27.2

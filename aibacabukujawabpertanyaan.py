@@ -1,15 +1,14 @@
 import gc
 import os
+import re
 import tempfile
+import numpy as np
+import faiss
 import streamlit as st
-from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader, TextLoader
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_community.vectorstores import FAISS
-from langchain_community.llms import HuggingFacePipeline
-from langchain.chains import RetrievalQA
-from langchain.prompts import PromptTemplate
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, pipeline
+from pypdf import PdfReader
+import docx2txt
+from sentence_transformers import SentenceTransformer
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 
 # ==============================================================================
 # KONFIGURASI HALAMAN WEB (STREAMLIT)
@@ -22,7 +21,7 @@ st.set_page_config(
 
 st.title("🤖 Sistem Tanya Jawab Dokumen Berbasis Transformer (RAG)")
 st.markdown("""
-**Irwan Abdullah, Modul Praktikum Kecerdasan Buatan**  
+**Irwan Abdullah, S.Kom., MM | Modul Praktikum Kecerdasan Buatan**  
 Sistem ini menggunakan arsitektur **Transformer Encoder** (*MiniLM*) untuk pencarian semantik 
 dan **Transformer Encoder-Decoder** (*Flan-T5*) untuk generasi jawaban berdasarkan dokumen.
 """)
@@ -32,46 +31,33 @@ dan **Transformer Encoder-Decoder** (*Flan-T5*) untuk generasi jawaban berdasark
 # ==============================================================================
 @st.cache_resource(show_spinner="Memuat model Transformer Encoder...")
 def load_embedding_model():
-    """
-    Menggunakan all-MiniLM-L6-v2 (~80 MB) agar sangat ringan di RAM Streamlit Cloud.
-    """
-    model_name = "sentence-transformers/all-MiniLM-L6-v2"
-    return HuggingFaceEmbeddings(
-        model_name=model_name,
-        model_kwargs={"device": "cpu"}
-    )
+    return SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device="cpu")
 
 @st.cache_resource(show_spinner="Memuat model Transformer Generator (Flan-T5)...")
 def load_llm_model():
-    """
-    Menggunakan google/flan-t5-small (~300 MB) dengan low_cpu_mem_usage=True
-    agar aman di batas RAM 1 GB Streamlit Community Cloud.
-    """
     model_id = "google/flan-t5-small"
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForSeq2SeqLM.from_pretrained(
         model_id,
         low_cpu_mem_usage=True
     )
-
-    pipe = pipeline(
-        "text2text-generation",
-        model=model,
-        tokenizer=tokenizer,
-        max_new_tokens=256,
-        temperature=0.2,
-        do_sample=True
-    )
-    return HuggingFacePipeline(pipeline=pipe)
+    return tokenizer, model
 
 # ==============================================================================
-# FUNGSI PEMROSESAN DOKUMEN (PDF, WORD, TXT)
+# FUNGSI EKSTRAKSI TEKS & CHUNKING MANDIRI (TANPA LANGCHAIN)
 # ==============================================================================
+def split_text_chunks(text, chunk_size=450, overlap=80):
+    text = re.sub(r"\s+", " ", text).strip()
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        chunks.append(text[start:end])
+        start += chunk_size - overlap
+    return chunks
+
 def process_uploaded_files(uploaded_files):
-    """
-    Membaca file PDF, DOCX, atau TXT, mengekstrak teks, dan memecahnya menjadi chunks.
-    """
-    all_documents = []
+    all_chunks = []
 
     for uploaded_file in uploaded_files:
         file_extension = os.path.splitext(uploaded_file.name)[1].lower()
@@ -80,20 +66,28 @@ def process_uploaded_files(uploaded_files):
             tmp_file_path = tmp_file.name
 
         try:
+            raw_text = ""
             if file_extension == ".pdf":
-                loader = PyPDFLoader(tmp_file_path)
+                reader = PdfReader(tmp_file_path)
+                for page in reader.pages:
+                    extracted = page.extract_text()
+                    if extracted:
+                        raw_text += extracted + "\n"
             elif file_extension == ".docx":
-                loader = Docx2txtLoader(tmp_file_path)
+                raw_text = docx2txt.process(tmp_file_path) or ""
             elif file_extension == ".txt":
-                loader = TextLoader(tmp_file_path, encoding="utf-8")
+                with open(tmp_file_path, "r", encoding="utf-8", errors="ignore") as f:
+                    raw_text = f.read()
             else:
                 st.warning(f"Format file {uploaded_file.name} tidak didukung.")
                 continue
 
-            docs = loader.load()
-            for doc in docs:
-                doc.metadata["source"] = uploaded_file.name
-            all_documents.extend(docs)
+            text_chunks = split_text_chunks(raw_text)
+            for chunk in text_chunks:
+                all_chunks.append({
+                    "content": chunk,
+                    "source": uploaded_file.name
+                })
 
         except Exception as e:
             st.error(f"Gagal membaca file {uploaded_file.name}: {e}")
@@ -101,13 +95,7 @@ def process_uploaded_files(uploaded_files):
             if os.path.exists(tmp_file_path):
                 os.remove(tmp_file_path)
 
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=450,
-        chunk_overlap=80,
-        separators=["\n\n", "\n", ".", " ", ""]
-    )
-    chunks = text_splitter.split_documents(all_documents)
-    return chunks
+    return all_chunks
 
 # ==============================================================================
 # ANTARMUKA PENGGUNA (SIDEBAR & MAIN AREA)
@@ -127,7 +115,7 @@ with st.sidebar:
     top_k = st.slider(
         "Jumlah Potongan Konteks (Top-K)",
         min_value=1, max_value=4, value=2,
-        help="Jumlah paragraf paling relevan yang diambil dari Vector DB (nilai 2-3 paling hemat memori)."
+        help="Jumlah paragraf paling relevan yang diambil dari Vector DB."
     )
 
     if st.button("Reset Riwayat Chat", use_container_width=True):
@@ -135,8 +123,10 @@ with st.sidebar:
         st.rerun()
 
 # Inisialisasi Session State
-if "vector_store" not in st.session_state:
-    st.session_state.vector_store = None
+if "faiss_index" not in st.session_state:
+    st.session_state.faiss_index = None
+if "doc_chunks" not in st.session_state:
+    st.session_state.doc_chunks = []
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 
@@ -150,8 +140,16 @@ if process_btn:
             if not chunks:
                 st.sidebar.error("Tidak ada teks yang berhasil diekstrak dari dokumen.")
             else:
-                embeddings = load_embedding_model()
-                st.session_state.vector_store = FAISS.from_documents(chunks, embeddings)
+                embed_model = load_embedding_model()
+                texts = [item["content"] for item in chunks]
+                embeddings = embed_model.encode(texts, convert_to_numpy=True).astype("float32")
+
+                dimension = embeddings.shape[1]
+                index = faiss.IndexFlatL2(dimension)
+                index.add(embeddings)
+
+                st.session_state.faiss_index = index
+                st.session_state.doc_chunks = chunks
                 gc.collect()
                 st.sidebar.success(
                     f"Berhasil memproses {len(chunks)} potongan teks dari {len(uploaded_files)} dokumen!"
@@ -160,7 +158,7 @@ if process_btn:
 # Area Utama: Tanya Jawab
 st.header("2. Ajukan Pertanyaan ke Dokumen")
 
-if st.session_state.vector_store is None:
+if st.session_state.faiss_index is None:
     st.info("Silakan unggah dokumen (PDF/Word/TXT) dan klik **'Proses & Latih Pengetahuan AI'** pada panel sebelah kiri untuk memulai.")
 else:
     for chat in st.session_state.chat_history:
@@ -169,8 +167,8 @@ else:
             if "sources" in chat:
                 with st.expander("Lihat Sumber Referensi (Konteks Transformer)"):
                     for idx, src in enumerate(chat["sources"]):
-                        st.markdown(f"**Kutipan {idx+1}** (Sumber: `{src.metadata.get('source', 'Unknown')}`):")
-                        st.caption(src.page_content)
+                        st.markdown(f"**Kutipan {idx+1}** (Sumber: `{src['source']}`):")
+                        st.caption(src["content"])
 
     user_question = st.chat_input("Tanyakan sesuatu berdasarkan isi dokumen Anda...")
 
@@ -181,41 +179,42 @@ else:
 
         with st.chat_message("assistant"):
             with st.spinner("Mencari konteks relevan & menyusun jawaban..."):
-                llm = load_llm_model()
+                embed_model = load_embedding_model()
+                query_vector = embed_model.encode([user_question], convert_to_numpy=True).astype("float32")
 
-                prompt_template = """Answer the question based strictly on the context below. If the answer is not in the context, say "Informasi tidak ditemukan di dokumen."
+                k = min(top_k, len(st.session_state.doc_chunks))
+                _, indices = st.session_state.faiss_index.search(query_vector, k)
+                retrieved_docs = [st.session_state.doc_chunks[i] for i in indices[0]]
 
-Context:
-{context}
+                context_text = "\n\n".join([doc["content"] for doc in retrieved_docs])
 
-Question: {question}
-Answer:"""
-                PROMPT = PromptTemplate(
-                    template=prompt_template, input_variables=["context", "question"]
+                tokenizer, llm_model = load_llm_model()
+                prompt = (
+                    f"Answer the question based strictly on the context below. "
+                    f"If the answer is not in the context, say 'Informasi tidak ditemukan di dokumen.'\n\n"
+                    f"Context:\n{context_text}\n\n"
+                    f"Question: {user_question}\nAnswer:"
                 )
 
-                qa_chain = RetrievalQA.from_chain_type(
-                    llm=llm,
-                    chain_type="stuff",
-                    retriever=st.session_state.vector_store.as_retriever(search_kwargs={"k": top_k}),
-                    return_source_documents=True,
-                    chain_type_kwargs={"prompt": PROMPT}
+                inputs = tokenizer(prompt, return_tensors="pt", max_length=512, truncation=True)
+                outputs = llm_model.generate(
+                    **inputs,
+                    max_new_tokens=200,
+                    temperature=0.2,
+                    do_sample=True
                 )
-
-                response = qa_chain.invoke({"query": user_question})
-                answer = response["result"]
-                source_docs = response["source_documents"]
+                answer = tokenizer.decode(outputs[0], skip_special_tokens=True)
 
                 st.markdown(answer)
 
                 with st.expander("Lihat Sumber Referensi (Konteks Transformer)"):
-                    for idx, src in enumerate(source_docs):
-                        st.markdown(f"**Kutipan {idx+1}** (Sumber: `{src.metadata.get('source', 'Unknown')}`):")
-                        st.caption(src.page_content)
+                    for idx, src in enumerate(retrieved_docs):
+                        st.markdown(f"**Kutipan {idx+1}** (Sumber: `{src['source']}`):")
+                        st.caption(src["content"])
 
                 st.session_state.chat_history.append({
                     "role": "assistant",
                     "content": answer,
-                    "sources": source_docs
+                    "sources": retrieved_docs
                 })
                 gc.collect()

@@ -21,7 +21,7 @@ st.set_page_config(
 
 st.title("🤖 Sistem Tanya Jawab Dokumen Berbasis Transformer (RAG)")
 st.markdown("""
-**Irwan Abdullah, S.Kom., MM | Modul Praktikum Kecerdasan Buatan**  
+**Irwan Abdullah | Modul Praktikum Kecerdasan Buatan**  
 Sistem ini menggunakan arsitektur **Transformer Encoder** (*MiniLM*) untuk pencarian semantik 
 dan **Transformer Encoder-Decoder** (*Flan-T5*) untuk generasi jawaban berdasarkan dokumen.
 """)

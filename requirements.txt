@@ -1,6 +1,4 @@
 streamlit
-langchain
-langchain-community
 sentence-transformers
 transformers
 torch

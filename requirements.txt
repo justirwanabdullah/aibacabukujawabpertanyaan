@@ -6,3 +6,5 @@ faiss-cpu
 pypdf
 docx2txt
 accelerate
+scikit-learn
+pandas

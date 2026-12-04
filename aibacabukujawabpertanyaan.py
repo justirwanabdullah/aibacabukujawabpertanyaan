@@ -21,7 +21,7 @@ from sklearn.metrics import accuracy_score, confusion_matrix, precision_score, r
 # ==============================================================================
 st.set_page_config(
     page_title="AI Document Q&A & Evaluasi RAG",
-    page_icon="🤖",
+    page_icon="🎓",
     layout="wide"
 )
 
